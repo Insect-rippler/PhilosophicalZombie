@@ -613,7 +613,6 @@ class ChatPage(QWidget):
         self.think_level = "Max"
         self.worker = None
         self._hide_timer = None
-        self._tip_group = None
         self._buffer = ""
         from PySide6.QtCore import QTimer as _QT
         self._clock_timer = _QT(self)
@@ -629,7 +628,6 @@ class ChatPage(QWidget):
         self._view_worker.view.connect(self._on_view)
         self._view_worker.stream.connect(self._on_stream)
         self._view_worker.done.connect(self._on_stream_done)
-        self._view_worker.tool.connect(self._on_tool)
         self._view_worker.error.connect(self._on_stream_error)
         self._view_worker.start()
         from PySide6.QtGui import QShortcut, QKeySequence
@@ -758,8 +756,8 @@ class ChatPage(QWidget):
         self.agent_name = "无名者"
         self.user_name = "无名者"
         self._locked = False
-        self._rendered_sig = None
-        self._view_claims = []
+        self._rows = []
+        self._row_widgets = []
         self._timer_targets = []
         self._silence_at = 0
         self._idle_enabled = True
@@ -773,6 +771,7 @@ class ChatPage(QWidget):
         self._stream_bubble = None
         self._stream_label = None
         self._buffer = ""
+        self._stream_text = ""
         self._pending_user = None
         self.refresh_state()
         self.refresh_view()
@@ -816,100 +815,186 @@ class ChatPage(QWidget):
             self.user_name = str(view.get("userName") or "").strip() or "无名者"
         self._update_bubble_names()
         self._apply_timer(view.get("timer"))
-        if not force and (self._stream_active
-                          or (self.worker and self.worker.isRunning())):
+        if not force and self._stream_active:
             return
-        messages = list(view.get("messages") or [])
-        if self._pending_user:
-            pending = str(self._pending_user.get("text") or "")
-            canonical = [str(m.get("text") or "") for m in messages
-                         if m.get("kind") == "user"]
-            if pending and pending not in canonical:
-                messages.append({"id": "local-user", "kind": "user",
-                                 "text": pending, "ts": ""})
-            elif pending:
-                self._pending_user = None
-        sig = self._message_signature(messages)
-        if sig == self._rendered_sig:
-            return
-        old = self._rendered_sig
-        if (old is not None and len(sig) > len(old)
-                and sig[:len(old)] == old):
-            self._append_view_messages(messages[len(old):])
-            self._rendered_sig = sig
-            return
-        self._render_view_messages(messages)
+        messages = [m for m in (view.get("messages") or []) if isinstance(m, dict)]
+        self._sync_messages(messages)
 
-    def _message_signature(self, messages):
-        out = []
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            kind = str(msg.get("kind") or "")
-            if kind == "tip":
-                items = tuple((str(x.get("name") or ""), str(x.get("text") or ""))
-                              for x in (msg.get("items") or []) if isinstance(x, dict))
-                out.append((kind, items))
-            else:
-                out.append((kind, str(msg.get("text") or "")))
-        return tuple(out)
+    # ---------- view 增量渲染 ----------
+    # 后端给每条消息一个稳定 id；这里按 id 对齐，只删掉窗口头部滚出去的行、
+    # 追加尾部新行，绝不因为窗口滑动重建整个消息区。
 
-    def _sig_add(self, kind, text):
-        """把屏幕上新多出来的一行记进签名。
+    @staticmethod
+    def _row_state(msg):
+        if str(msg.get("kind") or "") == "tip":
+            items = tuple((str(x.get("name") or ""), str(x.get("text") or ""))
+                          for x in (msg.get("items") or []) if isinstance(x, dict))
+            return ("tip", items)
+        return (str(msg.get("kind") or ""), str(msg.get("text") or ""))
 
-        签名必须等于「屏幕上实际有什么」，不能只等于「上一次 view 有什么」：
-        实时事件、流式正文、乐观用户气泡都是真实存在的行，漏记就会在
-        下一次 view 增量追加时再画一遍。
-        """
-        if self._rendered_sig is None:
-            return
-        self._rendered_sig = tuple(self._rendered_sig) + ((kind, str(text)),)
+    @staticmethod
+    def _tip_prefix(old, new):
+        old_items = [(str(x.get("name") or ""), str(x.get("text") or ""))
+                     for x in (old.get("items") or []) if isinstance(x, dict)]
+        new_items = [(str(x.get("name") or ""), str(x.get("text") or ""))
+                     for x in (new.get("items") or []) if isinstance(x, dict)]
+        return len(new_items) >= len(old_items) and new_items[:len(old_items)] == old_items
 
-    def _claim_view_row(self, kind, text):
-        """认领刚由 view 补进来的那一行。
-
-        服务端写 session 时会立刻推 view（core.session_hooks），所以旁白常常
-        先以 view 行到达、几十毫秒后才有对应的实时 tool 事件。同一件事只该
-        画一次：实时事件认领到就跳过，保留 view 那一份。
-        """
-        row = (kind, str(text))
-        for index, item in enumerate(self._view_claims):
-            if item == row:
-                del self._view_claims[index]
-                return True
-        return False
-
-    def _append_view_messages(self, messages):
-        group = None
-        self._view_claims = []          # 只有这一批 view 行能被实时事件认领
-        last = self.messages.itemAt(self.messages.count() - 2)
-        if last is not None and isinstance(last.widget(), TipGroup):
-            group = last.widget()
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            kind = str(msg.get("kind") or "")
-            ts = str(msg.get("ts") or "")
-            if kind == "tip":
-                if group is None:
-                    group = TipGroup()
-                    self.messages.insertWidget(self.messages.count() - 1, group)
-                for item in msg.get("items") or []:
-                    if isinstance(item, dict):
-                        group.add(str(item.get("text") or ""))
-                continue
-            group = None
-            text = str(msg.get("text") or "")
-            if not text:
-                continue
-            if kind in ("scene", "action", "narration", "line", "user", "assistant"):
-                self._view_claims.append((kind, text))
-                self.add_bubble(row_role(kind), text, ts=ts)
-        if group is not None:
+    def _make_row_widget(self, msg):
+        kind = str(msg.get("kind") or "")
+        ts = str(msg.get("ts") or "")
+        if kind == "tip":
+            group = TipGroup()
+            for item in msg.get("items") or []:
+                if isinstance(item, dict):
+                    group.add(str(item.get("text") or ""))
             group.collapse()
+            return group
+        role = row_role(kind)
+        bubble = Bubble(role, str(msg.get("text") or ""), None, ts,
+                        split=SPLIT_MESSAGES,
+                        agent_name=getattr(self, "agent_name", "无名者"),
+                        user_name=getattr(self, "user_name", "无名者"))
+        self.messages.setAlignment(bubble, Qt.AlignRight if role == "user" else Qt.AlignLeft)
+        self._fit_width(bubble)
+        return bubble
+
+    def _discard_row_widget(self, widget):
+        if widget is None:
+            return
+        try:
+            self.messages.removeWidget(widget)
+        except Exception:                    # noqa: BLE001
+            pass
+        widget.deleteLater()
+
+    def _adopt_row_widget(self, widget, at):
+        try:
+            current = self.messages.indexOf(widget)
+        except Exception:                    # noqa: BLE001
+            current = -1
+        if current < 0:
+            return None
+        if current != at:
+            self.messages.removeWidget(widget)
+            self.messages.insertWidget(at, widget)
+        return widget
+
+    def _append_row(self, msg):
+        kind = str(msg.get("kind") or "")
+        text = str(msg.get("text") or "")
+        at = len(self._row_widgets)
+        widget = None
+        if kind == "user" and self._pending_user is not None:
+            pending = self._pending_user
+            if text == str(pending.get("text") or ""):
+                self._pending_user = None
+                bubble = pending.get("bubble")
+                if bubble is not None:
+                    widget = self._adopt_row_widget(bubble, at)
+                    if widget is None:
+                        self._discard_row_widget(bubble)
+        elif kind == "assistant" and self._stream_bubble is not None and not self._stream_active:
+            bubble = self._stream_bubble
+            self._stream_bubble = None
+            self._stream_label = None
+            if text.strip() == str(self._stream_text or "").strip():
+                widget = self._adopt_row_widget(bubble, at)
+            if widget is None:
+                self._discard_row_widget(bubble)
+            self._stream_text = ""
+        if widget is None:
+            widget = self._make_row_widget(msg)
+            self.messages.insertWidget(at, widget)
+        self._row_widgets.append(widget)
+
+    def _replace_row(self, index, msg):
+        widget = self._make_row_widget(msg)
+        self.messages.insertWidget(index, widget)
+        old = self._row_widgets[index]
+        self._discard_row_widget(old)
+        self._row_widgets[index] = widget
+        self._rows[index] = msg
+
+    def _update_rows(self, messages):
+        for i, msg in enumerate(messages):
+            old = self._rows[i]
+            if self._row_state(old) == self._row_state(msg):
+                self._rows[i] = msg
+                continue
+            if (str(old.get("kind") or "") == "tip" and str(msg.get("kind") or "") == "tip"
+                    and isinstance(self._row_widgets[i], TipGroup)
+                    and self._tip_prefix(old, msg)):
+                group = self._row_widgets[i]
+                old_items = [x for x in (old.get("items") or []) if isinstance(x, dict)]
+                new_items = [x for x in (msg.get("items") or []) if isinstance(x, dict)]
+                for item in new_items[len(old_items):]:
+                    group.add(str(item.get("text") or ""))
+                self._rows[i] = msg
+                continue
+            self._replace_row(i, msg)
+
+    def _drop_leading_rows(self, count):
+        count = min(int(count), len(self._row_widgets))
+        for _ in range(count):
+            self._discard_row_widget(self._row_widgets.pop(0))
+        del self._rows[:count]
+
+    def _sync_messages(self, messages):
+        if not self._rows:
+            self._render_view_messages(messages)
+            return
+        old_ids = [str(m.get("id") or "") for m in self._rows]
+        new_ids = [str(m.get("id") or "") for m in messages]
+        if not all(old_ids) or not all(new_ids):
+            self._render_view_messages(messages)
+            return
+        if new_ids == old_ids:
+            self._update_rows(messages)
+            self._after_view_sync()
+            return
+        if not new_ids:
+            self._render_view_messages([])
+            return
+        try:
+            dropped = old_ids.index(new_ids[0])
+        except ValueError:
+            self._render_view_messages(messages)
+            return
+        overlap = len(old_ids) - dropped
+        if (overlap <= 0 or len(new_ids) < overlap
+                or new_ids[:overlap] != old_ids[dropped:]):
+            self._render_view_messages(messages)
+            return
+        if dropped:
+            self._drop_leading_rows(dropped)
+        self._update_rows(messages[:overlap])
+        for msg in messages[overlap:]:
+            self._append_row(msg)
+            self._rows.append(msg)
+        self._after_view_sync()
+
+    def _after_view_sync(self):
+        if getattr(self, "_follow", True):
+            bar = self.scroll.verticalScrollBar()
+            bar.setValue(bar.maximum())
         from PySide6.QtCore import QTimer
-        for delay in (0, 50, 200):
-            QTimer.singleShot(delay, self._settle)
+        QTimer.singleShot(0, self._settle)
+
+    def _render_view_messages(self, messages):
+        self._clear_bubbles()
+        for msg in messages:
+            self._append_row(msg)
+            self._rows.append(msg)
+        pending = self._pending_user
+        if pending is not None:
+            text = str(pending.get("text") or "")
+            if text and not any(str(m.get("kind") or "") == "user"
+                                and str(m.get("text") or "") == text for m in messages):
+                pending["bubble"] = self.add_bubble("user", text)
+            else:
+                self._pending_user = None
+        self._after_view_sync()
 
     def _on_stream(self, payload):
         if not isinstance(payload, dict):
@@ -919,14 +1004,17 @@ class ChatPage(QWidget):
         if not delta:
             return
         if not self._stream_active or sid != self._stream_id or self._stream_bubble is None:
+            if self._stream_bubble is not None:
+                self._discard_row_widget(self._stream_bubble)
             self._stream_active = True
             self._stream_id = sid
             self._buffer = ""
-            self.add_bubble("assistant", "", split=False)
-            self._stream_bubble = self.messages.itemAt(self.messages.count() - 2).widget()
+            self._stream_text = ""
+            self._stream_bubble = self.add_bubble("assistant", "", split=False)
             labels = self._stream_bubble.findChildren(QLabel) if self._stream_bubble else []
             self._stream_label = labels[-1] if labels else None
         self._buffer += delta
+        self._stream_text = self._buffer
         if self._stream_label is not None:
             self._stream_label.setText(wrap_chars(self._buffer))
         if self._stream_bubble is not None:
@@ -942,16 +1030,16 @@ class ChatPage(QWidget):
                 self._stream_label.setText(wrap_chars(text))
                 final = text
         if self._stream_bubble is not None:
-            # 流式气泡就是视图里那条 assistant 行：记进签名，收尾 view 不再补一遍
-            final = (final or getattr(self, "_buffer", "")).strip()
-            if final:
-                self._sig_add("assistant", final)
+            # 等收尾 view 到达时，把这个流式气泡认领成那条 assistant 行
+            self._stream_text = (final or getattr(self, "_buffer", "")).strip()
+        self._stream_active = False
+
+    def _on_stream_error(self, message):
+        self._discard_row_widget(self._stream_bubble)
         self._stream_active = False
         self._stream_bubble = None
         self._stream_label = None
-
-    def _on_stream_error(self, message):
-        self._stream_active = False
+        self._stream_text = ""
         self.add_bubble("narration", f"[连接出错] {message}")
         self.refresh_view()
 
@@ -983,41 +1071,6 @@ class ChatPage(QWidget):
             pass
         finally:
             self._sync_pending = False
-
-    def _render_view_messages(self, messages):
-        self._clear_bubbles()
-        # 整页重建后屏幕内容 = 这份 view，实时气泡和流式气泡都已销毁
-        self._view_claims = []
-        self._stream_active = False
-        self._stream_bubble = None
-        self._stream_label = None
-        group = None
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            kind = str(msg.get("kind") or "")
-            ts = str(msg.get("ts") or "")
-            if kind == "tip":
-                if group is None:
-                    group = TipGroup()
-                    self.messages.insertWidget(self.messages.count() - 1, group)
-                for item in msg.get("items") or []:
-                    if isinstance(item, dict):
-                        group.add(str(item.get("text") or ""))
-                continue
-            group = None
-            text = str(msg.get("text") or "")
-            if not text:
-                continue
-            if kind in ("scene", "action", "narration", "line", "user", "assistant"):
-                self.add_bubble(row_role(kind), text, ts=ts)
-        if group is not None:
-            group.collapse()
-        self._rendered_sig = self._message_signature(messages)
-        from PySide6.QtCore import QTimer
-        for delay in (0, 50, 200):
-            QTimer.singleShot(delay, self._settle)
-        self.scroll_to_bottom()
 
     def load_history(self):
         """启动时把 session 回放出来，切页不会丢对话。"""
@@ -1263,12 +1316,20 @@ class ChatPage(QWidget):
         menu.exec(self.scroll.viewport().mapToGlobal(pos))
 
     def _clear_bubbles(self):
-        """把消息区清空（会话被重置时用）。"""
+        """把消息区清空（整页重建 / 会话重置时用）。"""
         while self.messages.count() > 1:
             item = self.messages.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+        self._rows = []
+        self._row_widgets = []
+        if self._pending_user is not None:
+            self._pending_user["bubble"] = None
+        self._stream_active = False
+        self._stream_bubble = None
+        self._stream_label = None
+        self._stream_text = ""
         self._seen = 0
 
     def reload_all(self):
@@ -1282,6 +1343,7 @@ class ChatPage(QWidget):
         parts = [text]
         if not parts:
             parts = [""]
+        bubble = None
         for index, part in enumerate(parts):
             bubble = Bubble(role, part, media if index == 0 else None,
                             ts if index == 0 else "",
@@ -1293,6 +1355,7 @@ class ChatPage(QWidget):
             self._fit_width(bubble)
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.maximum())
+        return bubble
 
     def _refresh_identity(self):
         try:
@@ -1335,10 +1398,11 @@ class ChatPage(QWidget):
             return
         self.input.clear()
         self._follow = True
-        # 乐观显示；后端 view 到达前由 _pending_user 兜住
-        self._pending_user = {"text": text}
-        self.add_bubble("user", text)
-        self._sig_add("user", text)
+        # 乐观显示；后端 view 到达后按文本认领成正式那一行
+        if self._pending_user is not None and self._pending_user.get("bubble") is not None:
+            self._discard_row_widget(self._pending_user["bubble"])
+        self._pending_user = {"text": text, "bubble": None}
+        self._pending_user["bubble"] = self.add_bubble("user", text)
         self.scroll_to_bottom()
         try:
             data = api_send("POST", "/turn", {"text": text})
@@ -1415,42 +1479,6 @@ class ChatPage(QWidget):
             f"平均命中 {data.get('avg', 0):.0f}%   单次命中 {data.get('cache', 0):.0f}%   "
             f"已用上下文 {data.get('ratio', 0):.1f}%")
 
-    def _above_stream(self, role, text):
-        """把一条气泡插在流式正文上方（按到达顺序向上堆叠）。"""
-        import time as _t
-        bubble = Bubble(role, text, None, _t.strftime("%Y-%m-%d %H:%M:%S"),
-                        agent_name=getattr(self, "agent_name", "无名者"),
-                        user_name=getattr(self, "user_name", "无名者"))
-        stream = getattr(self, "_stream_bubble", None)
-        at = self.messages.indexOf(stream) if stream is not None else -1
-        if at < 0:
-            at = self.messages.count() - 1
-        self.messages.insertWidget(at, bubble)
-        self.messages.setAlignment(bubble, Qt.AlignRight if role == "user" else Qt.AlignLeft)
-        self._fit_width(bubble)
-        if getattr(self, "_follow", True):
-            bar = self.scroll.verticalScrollBar()
-            bar.setValue(bar.maximum())
-        return bubble
-
-    def _on_tool(self, payload):
-        kind = str(payload.get("kind") or "")
-        text = str(payload.get("text") or "").strip()
-        if not text:
-            return
-        if kind in ("scene", "action", "line", "narration"):
-            # active 的旁白进 session 时折成 narration 行，签名按 view 那一侧记
-            kind = "narration" if kind == "action" else kind
-            if self._claim_view_row(kind, text):
-                return                  # 这条 view 已经画过，实时事件不再补一遍
-            self._above_stream(row_role(kind), text)
-            self._sig_add(kind, text)
-            return
-        if self._tip_group is None:
-            self._tip_group = TipGroup()
-            self.messages.insertWidget(self.messages.count() - 1, self._tip_group)
-        self._tip_group.add(text)
-
     def _on_delta(self, text):
         self._buffer = getattr(self, "_buffer", "") + text
         label = getattr(self, "_stream_label", None)
@@ -1463,15 +1491,6 @@ class ChatPage(QWidget):
                     self._vbar.setValue(self._vbar.maximum())
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.maximum())
-
-    def _on_done(self, text):
-        label = getattr(self, "_stream_label", None)
-        if label is not None and text and text != getattr(self, "_buffer", ""):
-            label.setText(wrap_chars(text))
-        if self._tip_group is not None:
-            self._tip_group.collapse()
-            self._tip_group = None
-        self.refresh_view()
 
     def _on_error(self, message):
         label = getattr(self, "_stream_label", None)

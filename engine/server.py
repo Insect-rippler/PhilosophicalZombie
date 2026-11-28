@@ -508,7 +508,11 @@ def run_with_tools(payload, emit, stream_id=None):
 # ---------------- 状态 / 配置 / 文件 ----------------
 
 def session_history(limit=40, with_total=False):
-    """回读 session，给前端重建对话。工具调用折成旁白或提示行。"""
+    """回读 session，给前端重建对话。工具调用折成旁白或提示行。
+
+    每行带稳定 id（行号.序号）：session 只追加，窗口在头部滑动时 id 不变，
+    前端可以按 id 做增删，而不是整页重画。
+    """
     if not core.SESSION_PATH.exists():
         return []
     rows = []
@@ -526,7 +530,7 @@ def session_history(limit=40, with_total=False):
     results = {it.get("tool_call_id"): str(it.get("content") or "")
                for it in raw_items if it.get("role") == "tool"}
 
-    for item in raw_items:
+    for li, item in enumerate(raw_items):
         role = item.get("role")
         if role == "system":
             continue
@@ -537,6 +541,15 @@ def session_history(limit=40, with_total=False):
         text = str(content or "").strip()
         if role == "tool":
             continue
+
+        seq = 0
+
+        def push(kind, value, name=""):
+            nonlocal seq
+            rows.append({"role": kind, "text": value, "name": name,
+                         "ts": item.get("ts") or "", "id": f"{li}.{seq}"})
+            seq += 1
+
         if role == "assistant" and item.get("tool_calls"):
             visible_calls = [
                 call for call in item["tool_calls"]
@@ -558,16 +571,10 @@ def session_history(limit=40, with_total=False):
                     desc = next((str(args.get(k) or "").strip()
                                  for k in ("short", "long", "event")
                                  if str(args.get(k) or "").strip()), "")
-                    said = ""
                     if scene:
-                        rows.append({"role": "scene", "text": scene,
-                                     "ts": item.get("ts") or ""})
+                        push("scene", scene)
                     if desc:
-                        rows.append({"role": "narration", "text": desc,
-                                     "ts": item.get("ts") or ""})
-                    if said:
-                        rows.append({"role": "line", "text": said,
-                                     "ts": item.get("ts") or ""})
+                        push("narration", desc)
                 elif name == "line":
                     try:
                         args = json.loads((call.get("function") or {}).get("arguments") or "{}")
@@ -575,18 +582,17 @@ def session_history(limit=40, with_total=False):
                         args = {}
                     said = str(args.get("text") or "").strip()
                     if said:
-                        rows.append({"role": "line", "text": said,
-                                     "ts": item.get("ts") or ""})
+                        push("line", said)
                 elif name == "pause":
                     continue
                 elif name:
-                    rows.append({"role": "tip", "text": name})
+                    _, label = describe_tool(name, "", results.get(call.get("id") or "", ""))
+                    push("tip", label or name, name)
             if not text:
                 continue
         if not text:
             continue
-        rows.append({"role": role, "name": item.get("name") or "",
-                     "text": text, "ts": item.get("ts") or ""})
+        push(role, text, item.get("name") or "")
     if with_total:
         return rows[-limit:], len(rows)
     return rows[-limit:]
@@ -1289,7 +1295,8 @@ def _view_messages():
             continue
         if role == "tip":
             if tips is None:
-                tips = {"id": f"tip-{idx}", "kind": "tip", "items": [], "ts": ts}
+                tips = {"id": str(row.get("id") or f"tip-{idx}"), "kind": "tip",
+                        "items": [], "ts": ts}
                 out.append(tips)
             tips["items"].append({"name": row.get("name") or "tool", "text": text})
             continue
@@ -1298,7 +1305,8 @@ def _view_messages():
             kind = role
         else:
             kind = str(row.get("role") or "narration")
-        out.append({"id": f"m{idx}", "kind": kind, "text": text, "ts": ts})
+        out.append({"id": str(row.get("id") or f"m{idx}"), "kind": kind,
+                    "text": text, "ts": ts})
     return out
 
 
