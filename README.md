@@ -396,6 +396,7 @@ tools.tavily.api
 | 文档 | 内容 |
 |---|---|
 | `docs/architecture.md` | 整体架构与模块边界 |
+| `docs/backlog.md` | 待办清单与逐项设计顺序 |
 | `docs/context-trust.md` | 上下文可信度 |
 | `docs/protocol.md` | HTTP/SSE 协议 |
 | `docs/events-redesign.md` | 随机事件重构 |
